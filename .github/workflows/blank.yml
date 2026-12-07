@@ -20,7 +20,7 @@ concurrency:
 jobs:
   # ======== 阶段 1：探测最新版本并决定是否需要编译 ========
   check-updates:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     outputs:
       should_build: ${{ steps.check.outputs.should_build }}
       release_tag:  ${{ steps.check.outputs.release_tag }}
