@@ -225,9 +225,9 @@ jobs:
           if ldd objs/nginx 2>/dev/null | grep -qi 'libcoraza.*not found'; then
             echo "❌ libcoraza.so 运行期无法解析，构建无效"; exit 1
           fi
-          # 自检 5：确认二进制中包含 ML-KEM-768 相关符号
-          nm objs/nginx 2>/dev/null | grep -qi 'mlkem768' \
-            || { echo "❌ 未在 nginx 二进制中检测到 ML-KEM-768 符号，构建无效"; exit 1; }
+          # 自检 5：确认二进制中包含 X25519MLKEM768 密钥交换组（不走管道，避免 pipefail 触发 SIGPIPE）
+          grep -aFq 'X25519MLKEM768' objs/nginx \
+            || { echo "❌ 未在 nginx 二进制中检测到 X25519MLKEM768，构建无效"; exit 1; }
 
           # 准备打包目录，提取融合 WAF 与 OpenSSL 的 Nginx 二进制
           mkdir -p package_output/lib
