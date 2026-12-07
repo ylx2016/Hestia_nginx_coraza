@@ -1,4 +1,4 @@
-name: Auto Build Nginx with Coraza WAF
+name: Auto Build Nginx with Coraza WAF & OpenSSL
 
 on:
   workflow_dispatch:      # 支持在 GitHub 网页端手动触发（手动触发会强制重编最新版）
@@ -25,8 +25,9 @@ jobs:
       should_build: ${{ steps.check.outputs.should_build }}
       release_tag:  ${{ steps.check.outputs.release_tag }}
       nginx_version: ${{ steps.check.outputs.nginx_version }}
+      openssl_version: ${{ steps.check.outputs.openssl_version }}
     steps:
-      - name: Check latest Nginx version and Coraza module commit
+      - name: Check latest Nginx, OpenSSL LTS, and Coraza module commit
         id: check
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -41,6 +42,12 @@ jobs:
             | grep -oP 'nginx-\K[0-9]+\.[0-9]+\.[0-9]+(?=\.tar\.gz)' \
             | sort -V | tail -n 1 || true)
 
+          # 获取最新 OpenSSL 正式版（排除 draft、prerelease 及 alpha/beta/rc）
+          OPENSSL_LATEST=$(curl -fsSL "${auth[@]}" \
+            "https://api.github.com/repos/openssl/openssl/releases?per_page=100" \
+            | jq -r '.[] | select(.draft == false and .prerelease == false) | .tag_name | select(test("^openssl-[0-9]+\\.[0-9]+\\.[0-9]+$"))' \
+            | sed 's/^openssl-//' | sort -V | tail -n 1 || true)
+
           # coraza-nginx 模块最新提交，用于判断 WAF 模块本身是否有更新。
           CORAZA_HASH=$(curl -fsSL "${auth[@]}" \
             https://api.github.com/repos/corazawaf/coraza-nginx/commits/main \
@@ -49,16 +56,21 @@ jobs:
           if [ -z "$NGINX_LATEST" ] || [ "$NGINX_LATEST" = "null" ]; then
             echo "❌ 获取 Nginx 最新版本失败 (得到: '$NGINX_LATEST')"; exit 1
           fi
+          if [ -z "$OPENSSL_LATEST" ] || [ "$OPENSSL_LATEST" = "null" ]; then
+            echo "❌ 获取 OpenSSL 最新版本失败 (得到: '$OPENSSL_LATEST')"; exit 1
+          fi
           if [ -z "$CORAZA_HASH" ] || [ "$CORAZA_HASH" = "null" ]; then
             echo "❌ 获取 coraza-nginx commit 失败 (得到: '$CORAZA_HASH')"; exit 1
           fi
 
-          NEW_TAG="v${NGINX_LATEST}-coraza-${CORAZA_HASH}"
+          NEW_TAG="v${NGINX_LATEST}-ossl${OPENSSL_LATEST}-coraza-${CORAZA_HASH}"
           echo "Nginx 最新版本: $NGINX_LATEST"
+          echo "OpenSSL 最新版本: $OPENSSL_LATEST"
           echo "Coraza 模块提交: $CORAZA_HASH"
           echo "Generated Release Tag: $NEW_TAG"
-          echo "nginx_version=$NGINX_LATEST" >> $GITHUB_OUTPUT
-          echo "release_tag=$NEW_TAG"        >> $GITHUB_OUTPUT
+          echo "nginx_version=$NGINX_LATEST"     >> $GITHUB_OUTPUT
+          echo "openssl_version=$OPENSSL_LATEST" >> $GITHUB_OUTPUT
+          echo "release_tag=$NEW_TAG"            >> $GITHUB_OUTPUT
 
           # 手动触发(workflow_dispatch)：绕过「是否已构建」检查，强制编译最新版。
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
@@ -72,15 +84,16 @@ jobs:
             echo "should_build=true" >> $GITHUB_OUTPUT
           fi
 
-  # ======== 阶段 2：编译 Nginx + Coraza WAF ========
+  # ======== 阶段 2：编译 Nginx + OpenSSL (静态) + Coraza WAF ========
   build:
     needs: check-updates
     if: needs.check-updates.outputs.should_build == 'true'
     name: Compile Nginx on Ubuntu 24.04
     runs-on: ubuntu-24.04   # 固定 24.04，确保 glibc 版本与 HestiaCP 目标环境兼容
-    timeout-minutes: 40
+    timeout-minutes: 45
     env:
       NGINX_VERSION: ${{ needs.check-updates.outputs.nginx_version }}
+      OPENSSL_VERSION: ${{ needs.check-updates.outputs.openssl_version }}
 
     steps:
       - name: Checkout repository
@@ -91,6 +104,7 @@ jobs:
         with:
           go-version: 'stable'   # 始终使用最新稳定版 Go
           cache: false
+
       - name: Install Build Dependencies
         run: |
           sudo apt-get update
@@ -101,8 +115,15 @@ jobs:
         run: |
           set -euo pipefail
           echo "Downloading Nginx version ${NGINX_VERSION}..."
-          wget -q https://nginx.org/download/nginx-${NGINX_VERSION}.tar.gz
-          tar -zxf nginx-${NGINX_VERSION}.tar.gz
+          wget -q "https://nginx.org/download/nginx-${NGINX_VERSION}.tar.gz"
+          tar -zxf "nginx-${NGINX_VERSION}.tar.gz"
+
+      - name: Download OpenSSL Source
+        run: |
+          set -euo pipefail
+          echo "Downloading OpenSSL version ${OPENSSL_VERSION}..."
+          wget -q "https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VERSION}/openssl-${OPENSSL_VERSION}.tar.gz"
+          tar -zxf "openssl-${OPENSSL_VERSION}.tar.gz"
 
       - name: Download and Build Libcoraza Engine
         run: |
@@ -133,12 +154,13 @@ jobs:
         run: |
           echo "Cloning Coraza Nginx C module source..."
           git clone --recursive https://github.com/corazawaf/coraza-nginx.git
+
       - name: Configure and Compile Nginx
         run: |
           set -euo pipefail
-          cd nginx-${NGINX_VERSION}
-          # 完美复刻 HestiaCP Nginx 官方编译参数，末尾 --add-module 将 Coraza 静态内置。
-          # cc-opt/ld-opt 中的路径按版本号动态生成，避免硬编码旧版本。
+          cd "nginx-${NGINX_VERSION}"
+          # 复刻 HestiaCP Nginx 官方编译参数，静态链接 OpenSSL LTS 与 Coraza 模块。
+          # Nginx 默认会向 OpenSSL 传入 no-shared；追加 no-tests no-apps 缩短编译耗时。
           ./configure \
           --prefix=/etc/nginx \
           --sbin-path=/usr/sbin/nginx \
@@ -182,19 +204,32 @@ jobs:
           --with-stream_ssl_preread_module \
           --with-cc-opt="-g -O2 -fno-omit-frame-pointer -mno-omit-leaf-frame-pointer -ffile-prefix-map=/home/builder/debuild/nginx-${NGINX_VERSION}/debian/debuild-base/nginx-${NGINX_VERSION}=. -flto=auto -ffat-lto-objects -fstack-protector-strong -fstack-clash-protection -Wformat -Werror=format-security -fcf-protection -fdebug-prefix-map=/home/builder/debuild/nginx-${NGINX_VERSION}/debian/debuild-base/nginx-${NGINX_VERSION}=/usr/src/nginx-${NGINX_VERSION}-1~noble -fPIC" \
           --with-ld-opt='-Wl,-Bsymbolic-functions -flto=auto -ffat-lto-objects -Wl,-z,relro -Wl,-z,now -Wl,--as-needed -pie' \
+          --with-openssl="../openssl-${OPENSSL_VERSION}" \
+          --with-openssl-opt="enable-ec_nistp_64_gcc_128 no-tests no-apps" \
           --add-module=../coraza-nginx
+
           # 使用全部可用核心加速编译
           make -j"$(nproc)"
 
-          # 自检：确认二进制可执行且 Coraza 模块已编入
+          # 自检 1：确认 Coraza 模块已编入
           ./objs/nginx -V 2>&1 | grep -q 'coraza-nginx' \
             || { echo "❌ coraza-nginx 模块未编入，构建无效"; exit 1; }
-          # 自检：确认运行期能解析到 libcoraza.so（避免"二进制在但库缺失"）
+          # 自检 2：确认目标 OpenSSL 版本已编入
+          ./objs/nginx -V 2>&1 | grep -q "built with OpenSSL ${OPENSSL_VERSION}" \
+            || { echo "❌ OpenSSL ${OPENSSL_VERSION} 未正确编入，构建无效"; exit 1; }
+          # 自检 3：确认未动态依赖宿主机 libssl/libcrypto（确保替换到 Ubuntu 24.04 不受系统 OpenSSL 3.0 影响）
+          if ldd objs/nginx 2>/dev/null | grep -qE 'libssl\.so|libcrypto\.so'; then
+            echo "❌ nginx 仍动态链接了系统 OpenSSL，静态链接失败"; exit 1
+          fi
+          # 自检 4：确认运行期能解析到 libcoraza.so（避免"二进制在但库缺失"）
           if ldd objs/nginx 2>/dev/null | grep -qi 'libcoraza.*not found'; then
             echo "❌ libcoraza.so 运行期无法解析，构建无效"; exit 1
           fi
+          # 自检 5：确认二进制中包含 ML-KEM-768 相关符号
+          nm objs/nginx 2>/dev/null | grep -qi 'mlkem768' \
+            || { echo "❌ 未在 nginx 二进制中检测到 ML-KEM-768 符号，构建无效"; exit 1; }
 
-          # 准备打包目录，提取融合 WAF 的 Nginx 二进制
+          # 准备打包目录，提取融合 WAF 与 OpenSSL 的 Nginx 二进制
           mkdir -p package_output/lib
           cp objs/nginx package_output/
 
@@ -223,15 +258,16 @@ jobs:
         run: |
           set -euo pipefail
           files="nginx_custom.tar.gz nginx_custom.tar.gz.sha256"
-          title="Nginx ${NGINX_VERSION} (Coraza Static Build)"
+          title="Nginx ${NGINX_VERSION} + OpenSSL ${OPENSSL_VERSION} (Coraza Static Build)"
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "Release $TAG 已存在，覆盖上传资产。"
             gh release upload "$TAG" $files --clobber
             gh release edit "$TAG" --title "$title"
           else
             gh release create "$TAG" $files --title "$title" \
-              --notes "Nginx ${NGINX_VERSION} + Coraza WAF (libcoraza + coraza-nginx)，编译于 $(date -u '+%Y-%m-%d %H:%M UTC')"
+              --notes "Nginx ${NGINX_VERSION} + OpenSSL ${OPENSSL_VERSION} (静态链接，支持 X25519MLKEM768) + Coraza WAF (libcoraza + coraza-nginx)，编译于 $(date -u '+%Y-%m-%d %H:%M UTC')"
           fi
+
       # 把本次编译信息写进 main 分支的 README，产生一次仓库提交。
       # GitHub 会在「仓库 60 天无活动」时自动停用 schedule 触发的 workflow，
       # 每次构建刷新 README（版本号+时间）即刷新活动时间，让定时任务不被停用。
@@ -239,9 +275,9 @@ jobs:
         run: |
           set -euo pipefail
           cat > README.md <<'EOF'
-          # Nginx + Coraza WAF 自动构建
+          # Nginx + OpenSSL + Coraza WAF 自动构建
 
-          自动编译静态内置 [Coraza WAF](https://github.com/corazawaf/coraza-nginx)（libcoraza + coraza-nginx）的 Nginx，定时检查上游更新并发布。
+          自动编译静态内置 OpenSSL LTS（支持后量子密钥交换 `X25519MLKEM768`）与 [Coraza WAF](https://github.com/corazawaf/coraza-nginx)（libcoraza + coraza-nginx）的 Nginx，定时检查上游更新并发布。
 
           ## 最新版本
 
@@ -254,15 +290,15 @@ jobs:
           | --- | --- |
           | linux/amd64 (glibc, Ubuntu 24.04) | [nginx_custom.tar.gz](https://github.com/__REPO__/releases/latest/download/nginx_custom.tar.gz) |
 
-          解压后包含 `nginx` 二进制与 `lib/libcoraza.so` 引擎库。校验文件：[nginx_custom.tar.gz.sha256](https://github.com/__REPO__/releases/latest/download/nginx_custom.tar.gz.sha256)。
+          解压后包含 `nginx` 二进制（已静态链接 OpenSSL LTS）与 `lib/libcoraza.so` 引擎库。校验文件：[nginx_custom.tar.gz.sha256](https://github.com/__REPO__/releases/latest/download/nginx_custom.tar.gz.sha256)。
 
           [查看全部 Release](https://github.com/__REPO__/releases)
 
           ## 说明
 
-          - 定时任务每周日 03:17 UTC 运行，仅当 Nginx 有新版本或 coraza-nginx 有新提交时才编译；手动触发则强制重编。
-          - 始终使用 nginx.org 最新版本与最新稳定版 Go 编译。
-          - 固定在 Ubuntu 24.04 上编译，确保 glibc 版本与 HestiaCP 目标环境兼容。
+          - 定时任务每周日 03:17 UTC 运行，仅当 Nginx、OpenSSL 或 coraza-nginx 有更新时才编译；手动触发则强制重编。
+          - 始终使用 nginx.org 最新版本、OpenSSL LTS 最新正式版与最新稳定版 Go 编译。
+          - 固定在 Ubuntu 24.04 上编译，静态链接 OpenSSL，确保与 HestiaCP 目标环境兼容且不依赖系统 OpenSSL 3.0。
           - 每次构建都会更新本 README，以此产生提交、保持仓库活跃，避免 GitHub 因「60 天无活动」自动停用定时任务。
           - 仅保留最新 3 个 Release。
 
@@ -282,6 +318,7 @@ jobs:
           else
             echo "README 无变化，跳过提交。"
           fi
+
       # 用 gh CLI 清理旧 Release 与旧 workflow run，控制仓库体积。
       - name: Prune old releases and workflow runs
         env:
